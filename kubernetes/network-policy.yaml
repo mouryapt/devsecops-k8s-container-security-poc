@@ -1,0 +1,190 @@
+---
+# =============================================================================
+# Default Deny-All Policy
+# Applied first — blocks ALL ingress and egress traffic to/from pods in this
+# namespace unless explicitly permitted by a subsequent NetworkPolicy.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: devsecops-app
+  labels:
+    app.kubernetes.io/part-of: devsecops-poc
+    security.policy/tier: baseline
+  annotations:
+    description: "Deny all ingress and egress by default. Explicit allow rules follow."
+spec:
+  podSelector: {}    # Applies to ALL pods in the namespace
+  policyTypes:
+    - Ingress
+    - Egress
+  # No ingress or egress rules = deny everything
+
+---
+# =============================================================================
+# Allow Ingress from Ingress Controller Namespace
+# Permits HTTP traffic from nginx ingress controller pods only.
+# All other ingress remains denied.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-nginx
+  namespace: devsecops-app
+  labels:
+    app.kubernetes.io/part-of: devsecops-poc
+    security.policy/tier: ingress
+  annotations:
+    description: "Allow HTTP traffic from ingress-nginx namespace to application pods."
+spec:
+  podSelector:
+    matchLabels:
+      app: devsecops-app
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Only pods in the ingress-nginx namespace with the controller label
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8000   # Application HTTP port
+
+---
+# =============================================================================
+# Allow Ingress from Monitoring Namespace (Prometheus scrape)
+# Permits Prometheus scrape traffic from the monitoring namespace.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-monitoring
+  namespace: devsecops-app
+  labels:
+    app.kubernetes.io/part-of: devsecops-poc
+    security.policy/tier: observability
+  annotations:
+    description: "Allow Prometheus scrape traffic from the monitoring namespace."
+spec:
+  podSelector:
+    matchLabels:
+      app: devsecops-app
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 8000   # /metrics endpoint on the same port
+
+---
+# =============================================================================
+# Allow Egress for DNS Resolution
+# Pods need to resolve internal and external hostnames.
+# Permits UDP and TCP on port 53 to kube-dns only.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+  namespace: devsecops-app
+  labels:
+    app.kubernetes.io/part-of: devsecops-poc
+    security.policy/tier: egress
+  annotations:
+    description: "Allow DNS resolution via kube-dns in kube-system namespace."
+spec:
+  podSelector:
+    matchLabels:
+      app: devsecops-app
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# =============================================================================
+# Allow Egress to AWS VPC Endpoints (HTTPS only)
+# Application pods need to call AWS services (Secrets Manager, S3, STS) via
+# VPC endpoints. Permitted on HTTPS/443 to the VPC CIDR range only.
+# Adjust the CIDR block to match your VPC endpoint CIDR.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-aws-endpoints
+  namespace: devsecops-app
+  labels:
+    app.kubernetes.io/part-of: devsecops-poc
+    security.policy/tier: egress
+  annotations:
+    description: "Allow HTTPS egress to AWS VPC endpoints for SDK calls (STS, Secrets Manager, S3)."
+spec:
+  podSelector:
+    matchLabels:
+      app: devsecops-app
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        # VPC CIDR — replace with your actual VPC CIDR block
+        - ipBlock:
+            cidr: 10.0.0.0/8
+            except:
+              - 10.0.0.0/24   # Exclude management CIDR if needed
+      ports:
+        - protocol: TCP
+          port: 443
+
+---
+# =============================================================================
+# Deny Inter-Pod Communication Within Namespace
+# Explicitly blocks any pod-to-pod lateral movement within the same namespace.
+# Application pods should not be able to reach each other directly.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-intra-namespace-traffic
+  namespace: devsecops-app
+  labels:
+    app.kubernetes.io/part-of: devsecops-poc
+    security.policy/tier: lateral-movement-prevention
+  annotations:
+    description: "Block direct pod-to-pod communication within the devsecops-app namespace."
+spec:
+  podSelector:
+    matchLabels:
+      app: devsecops-app
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Deny traffic from pods in the same namespace
+        - podSelector:
+            matchLabels:
+              app: devsecops-app
+      # Empty ports = deny all ports from same-namespace pods

@@ -1,0 +1,172 @@
+---
+# =============================================================================
+# ServiceAccount
+# Dedicated service account for the application — never use the 'default' SA.
+# The IRSA annotation links this SA to the AWS IAM role, enabling the pod to
+# obtain short-lived AWS credentials via OIDC without any stored secrets.
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: devsecops-app-sa
+  namespace: devsecops-app
+  labels:
+    app: devsecops-app
+    app.kubernetes.io/name: devsecops-app-sa
+    app.kubernetes.io/component: service-account
+    app.kubernetes.io/part-of: devsecops-poc
+  annotations:
+    # IRSA annotation — links this Kubernetes SA to the IAM role via OIDC.
+    # The IAM role trust policy restricts assumption to exactly this SA
+    # in exactly this namespace — no other pod can assume this role.
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/devsecops-poc-irsa-role
+    eks.amazonaws.com/token-expiration: "86400"     # Token expires in 24 hours
+    eks.amazonaws.com/sts-regional-endpoints: "true" # Use regional STS endpoints
+automountServiceAccountToken: true   # Required for IRSA token projection
+
+---
+# =============================================================================
+# Role — Least Privilege
+# Grants ONLY the specific verbs on ONLY the specific resources the application
+# actually needs. No wildcards. Namespace-scoped (not a ClusterRole).
+#
+# Permissions granted:
+#   - configmaps: get, list (read application configuration)
+#   - secrets: get (read application secrets — referenced by name only)
+#   - pods: get, list (optional: allows health-check self-inspection)
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: devsecops-app-role
+  namespace: devsecops-app
+  labels:
+    app: devsecops-app
+    app.kubernetes.io/name: devsecops-app-role
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/part-of: devsecops-poc
+  annotations:
+    description: >
+      Least-privilege role for the devsecops-app service account.
+      Grants read-only access to ConfigMaps and named Secrets in this namespace.
+      No write permissions. No cluster-level permissions.
+rules:
+  # Read application configuration from ConfigMaps
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    verbs:
+      - get
+      - list
+    resourceNames:
+      - devsecops-app-config     # Restrict to the specific ConfigMap by name
+
+  # Read specific secrets required by the application
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+    resourceNames:
+      - devsecops-app-db-credentials   # Only these named secrets — no wildcard
+      - devsecops-app-api-keys
+
+  # Allow the pod to inspect its own status (used by health-check sidecar)
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+
+---
+# =============================================================================
+# RoleBinding
+# Binds the Role to the ServiceAccount.
+# Namespace-scoped — cannot be used to escalate to cluster-level permissions.
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: devsecops-app-rolebinding
+  namespace: devsecops-app
+  labels:
+    app: devsecops-app
+    app.kubernetes.io/name: devsecops-app-rolebinding
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/part-of: devsecops-poc
+  annotations:
+    description: >
+      Binds devsecops-app-role to the devsecops-app-sa service account.
+      Scoped to the devsecops-app namespace only.
+subjects:
+  - kind: ServiceAccount
+    name: devsecops-app-sa
+    namespace: devsecops-app
+roleRef:
+  kind: Role
+  name: devsecops-app-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# =============================================================================
+# Role — CI/CD Deployment Role (used by GitHub Actions Helm deploy step)
+# Grants the Helm deployer permission to manage the application's Kubernetes
+# resources within this namespace only.
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: devsecops-helm-deployer-role
+  namespace: devsecops-app
+  labels:
+    app: devsecops-app
+    app.kubernetes.io/component: rbac-cicd
+    app.kubernetes.io/part-of: devsecops-poc
+  annotations:
+    description: >
+      Scoped role for Helm deployment from GitHub Actions.
+      Allows creating/updating Deployments, Services, ConfigMaps, and reading Secrets.
+      Restricted to the devsecops-app namespace.
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "serviceaccounts"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]   # Read only — Helm reads secrets but never creates them
+
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list"]   # Helm can inspect but not modify RBAC
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: devsecops-helm-deployer-rolebinding
+  namespace: devsecops-app
+  labels:
+    app: devsecops-app
+    app.kubernetes.io/component: rbac-cicd
+    app.kubernetes.io/part-of: devsecops-poc
+subjects:
+  - kind: ServiceAccount
+    name: github-actions-deployer
+    namespace: kube-system   # CI/CD service account lives in kube-system
+roleRef:
+  kind: Role
+  name: devsecops-helm-deployer-role
+  apiGroup: rbac.authorization.k8s.io
